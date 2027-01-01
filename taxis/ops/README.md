@@ -31,7 +31,7 @@ has been run and what has not.
 | `taxis-filecheck-prove` (makers) | `cd taxis/filecheck-prove && cargo build --release --locked`, with Go and `protoc` (the system's `protobuf-compiler`) on `PATH`: the Groth16 prover is built in, and without `protoc` the build stops in `sp1-prover-types`. The same two are needed to build `taxis-gate-host` (redeemers) |
 | the file-check program (an ELF file) (makers) | the pinned build of `taxis/filecheck-guest` (`repro/taxis-guests.sh`). `taxis-filecheck-prove vkey <elf>` must print the draw's `CHECK_VKEY()` |
 | `groth16_vk.bin` | `tools/bridge/ceremony/groth16_vk.bin` (the tools refuse any other file) |
-| the ceremony's circuit files (makers) | `groth16_pk.bin` (8,781,425,781 bytes, sha256 `e1d73f59bfb73b37983f70e61993b5572ed6bc804a96588b0a48eb43269460e1`, the `pk_sha256` of `tools/bridge/ceremony/groth16_vk.bin.seal.json`), `groth16_circuit.bin` (1,545,308,789 bytes, sha256 `0e9730237d1daba6b6c068774c3bc855510bb86eb79d20003b312b9bcb95fe78`) and `groth16_vk.bin`, all three in `$HOME/.sp1/circuits/8023db1a697598a2-groth16-dev/`. The repo does not yet say where the first two are published: ask the deployer, and check both hashes |
+| the ceremony's circuit files (makers and redeemers) | [Download and verify the ceremony files](#ceremony-files) for the BLS12-381 wrap |
 
 Every script reads:
 
@@ -70,6 +70,40 @@ vouches 0/2 by block 17200 (3601 blocks left at block 13599)
 The transaction must land by the indicated block. Once that block is mined an unfinished window shows
 as closed. A vouch window can outlast the share window; it cannot make up for a missing share.
 Run `bash taxis/ops/lock-state.test.sh` from the repository root for the offline checks.
+
+### Ceremony files
+
+The [published Taxis bundle](https://gist.github.com/z0r0z/4d9c615db3ae77c13b03dfc939e6df76/47ac43318d4f21972ef9557765ad03382c96031a#file-7-downloads-md)
+lists IPFS CIDs, sizes and SHA-256 hashes. Save the raw `fetch_ceremony.py` and `downloads.json` from that
+revision together. Review the script and run these commands from their directory. The first command checks
+both files before you run the downloader. Stop on any mismatch.
+
+```sh
+sha256sum -c - <<'EOF' &&
+fb70252bc0e20d458bab9440553627e22a7c0b9a9ba17acde847eeed3592d81c  fetch_ceremony.py
+18eaea0963796f1b04b87b9ad41913ff87f107b332e78d7c33b3f8cedb4c9b19  downloads.json
+EOF
+python3 fetch_ceremony.py downloads.json
+```
+
+The downloader puts five files (10.44 GB, including `constraints.json` and `groth16_witness.json`) in
+`$HOME/.sp1/circuits/8023db1a697598a2-groth16-dev/`. Run it again to resume, or add `--gateway URL`
+with another IPFS gateway's base URL ending in `/ipfs/`. To check all five locally without downloading:
+
+```sh
+python3 fetch_ceremony.py --check downloads.json
+```
+
+For a manual download, the three binary files must match these pins. The proving and verifying key hashes
+are also in [the seal record](../../tools/bridge/ceremony/groth16_vk.bin.seal.json).
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `groth16_pk.bin` | 8,781,425,781 | `e1d73f59bfb73b37983f70e61993b5572ed6bc804a96588b0a48eb43269460e1` |
+| `groth16_circuit.bin` | 1,545,308,789 | `0e9730237d1daba6b6c068774c3bc855510bb86eb79d20003b312b9bcb95fe78` |
+| `groth16_vk.bin` | 732 | `bee8798789a88ad622117d9732f976b22cb4518ca2effcbbdc3a447648c0d850` |
+
+These checks cover the shared prover files only. The pinned gate ELF and each lock's maker files are separate.
 
 ## Seat holder (once)
 
@@ -286,7 +320,7 @@ the one you take (`lock-state.sh`, and its payment on Bitcoin).
 ## Redeemer
 
 Whoever owns a lock's NFT can burn it and take the coin on Bitcoin. If the NFT is in the vault, take it out first
-(`vault-withdraw.sh <nft id>`). The burn cannot be undone.
+(`vault-withdraw.sh <nft id>`). The burn cannot be undone. [Check the ceremony files](#ceremony-files) before burning.
 
 | Step | Command | Needs | Prints |
 |---|---|---|---|

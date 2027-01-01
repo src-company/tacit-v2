@@ -147,7 +147,7 @@ Sepolia must be deployed with, and what every maker's file is encrypted to (a ma
    without that step is built against crates.io's SP1. `./use-bls-sp1.sh --off` puts the host's lockfile back.
 3. `TAXIS_GATE_VKEY` in `deploy.env` is that key. Keep the ELF: the redeemer proves with the same file.
 
-A redemption proof also needs the Groth16 key of the ceremony in `$HOME/.sp1/circuits/8023db1a697598a2-groth16-dev/`
+A redemption proof also needs the [ceremony files](../README.md#ceremony-files) in `$HOME/.sp1/circuits/8023db1a697598a2-groth16-dev/`
 (`groth16_pk.bin`, 8,781,425,781 bytes, sha256 `e1d73f59bfb73b37983f70e61993b5572ed6bc804a96588b0a48eb43269460e1`;
 `groth16_circuit.bin`; and `tools/bridge/ceremony/groth16_vk.bin`), with `SP1_CIRCUIT_MODE=dev` and the host's
 `--other-groth16-key`, as `taxis/gate/evidence/mainnet-lc-2026-12-22/prove-lc.sh` ran it.
