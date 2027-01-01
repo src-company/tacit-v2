@@ -288,13 +288,43 @@ the one you take (`lock-state.sh`, and its payment on Bitcoin).
 Whoever owns a lock's NFT can burn it and take the coin on Bitcoin. If the NFT is in the vault, take it out first
 (`vault-withdraw.sh <nft id>`). The burn cannot be undone.
 
+### Check the maker files before burning (mainnet)
+
+Use a trusted Ethereum mainnet node (`ETH_RPC_URL`), Foundry `cast`, Python 3 and a trusted release build
+at `taxis/target/release/taxis`. From this directory run `python3 -B preburn.py NFT_ID DIRECTORY` with a
+decimal lock NFT id. The checker reads the finalized NFT record and reports its seed and maker count.
+With an empty directory it stops with a list of missing files. Obtain the files in step 0 **before burning**,
+using one numbered directory per slot starting at zero, e.g. `DIRECTORY/0/{checked.bin,proof.bin,share.lock}`.
+Treat maker URLs as untrusted. The checker never follows them. Keep the directory private and unchanged.
+Allow about 31.5 GB per maker. Use the `--features parallel` build in the tools table. On the measured
+128-thread machine one check took 48 minutes and peaked at 88.4 GB of memory. Slots run sequentially,
+so budget roughly 96 minutes for two makers or 144 minutes for three on similar hardware, plus downloads.
+Actual times vary.
+
+Run the same command again. It first compares every gate point and each small file pair against its on-chain
+note. These checks alone cannot verify the large files. It then runs the production `taxis check-share` for every slot,
+requiring the exact seed, slot and nonzero on-chain note for each. Any failure or interruption leaves the set
+unverified. Keep the verified copies for steps 6 and 7 instead of fetching them again. Recheck after any change.
+The script checks file metadata for changes during the run, assuming a trusted local filesystem and RPC.
+It uses the deployment in `DEPLOYMENTS.md` and reports a historical block, even if ownership changes later.
+It never signs, writes a secret, or authorizes a burn. Success only covers maker files. It cannot establish
+key deletion, current ownership or maturity, node history availability, future proof generation, opening or payout.
+The existing burn command does not enforce this check.
+
+Offline harness: `python3 -B test_preburn.py` (mock chain and checker, real ABI round trip if cast is installed).
+
+For portable backups and offline integrity checks, see [Maker archive v1](MAKER-ARCHIVE.md).
+
+### Redemption steps
+
 | Step | Command | Needs | Prints |
 |---|---|---|---|
-| 1. Burn, naming a key | `redeem-commit.sh <nft id> <secret file> [send]` | `KEY_FILE` of the NFT's owner | the key; with `send`, the transaction, then the key as the gate holds it |
+| 0. Fetch and verify every maker's files before burning | `checker-fetch.sh <seed> <slot> <dir>` per slot, then on mainnet `python3 -B preburn.py NFT_ID DIRECTORY` as above | 31.5 GB per maker and a checker machine | Keep every verified copy. Stop on any missing or failed check. |
+| 1. Burn, naming a key (only after step 0 and the node checks below) | `redeem-commit.sh <nft id> <secret file> [send]` | `KEY_FILE` of the NFT's owner | the key; with `send`, the transaction, then the key as the gate holds it |
 | 2. Wait | (nothing) | the burn's block finalized on Ethereum (about 13 minutes) | |
 | 3. Gather the proof's inputs | `taxis-gate-host inputs --consensus-rpc <url> --execution-rpc <url> --pool $GATE --seed <seed> --key <secret file> --save <file>` | a beacon node and an execution node | a file that holds all the program reads but the secret |
 | 4. Prove the burn | `taxis-gate-host groth16 --elf <gate program> --load <file> --key <secret file> --nonce <w0,w1,w2,w3>` | the gate program's pinned build, the circuit files, a large machine | the proof and its public values |
-| 5. Fetch every maker's files | `checker-fetch.sh <seed> <slot> <dir>` for each slot | 31.5 GB of disk a maker | the three files |
+| 5. Locate the copies retained in step 0 | Use the same numbered directories | All slots unchanged | Three files per maker |
 | 6. Write each share's record | `open-prep.sh <seed> <slot> <dir>/checked.bin <dir>/share.lock` | (reads only) | `<dir>/share.lock.share`, refused if the share is not the slot's |
 | 7. Open | `taxis open --output-key <outputKeyOf(seed)> --vk-bin $TAXIS_VK_BIN <export> <proof> <dir0>/share.lock <dir1>/share.lock ...` | every maker's file | `<dir0>/share.lock.key`: the lock's private key (mode 600) |
 | 8. Spend | import `tr(<that key>)` into a Bitcoin wallet, then `spend-bitcoind.sh <wallet> <destination>` | `BITCOIN_CLI` | the txid |
