@@ -288,6 +288,23 @@ the one you take (`lock-state.sh`, and its payment on Bitcoin).
 Whoever owns a lock's NFT can burn it and take the coin on Bitcoin. If the NFT is in the vault, take it out first
 (`vault-withdraw.sh <nft id>`). The burn cannot be undone.
 
+Before sending a burn, check the execution RPC for the **versioned seat gate** and the lock's seed:
+
+```sh
+taxis-gate-host preflight --consensus-rpc "$BEACON_RPC_URL" --execution-rpc "$ETH_RPC_URL" --pool "$GATE" --seed "$SEED"
+```
+
+Use the host built for your chain. Supply the same beacon endpoint and, when required, `--fork-witness <file>`
+as for `inputs`. No key or ELF is needed. The RPC can see which lock you query. The host reads the gate
+getters and requests `eth_getProof` at the exact block reached by its light client. Some nodes can answer
+at the chain tip but refuse that older block. Try another endpoint in that case. Never substitute `latest`.
+
+Exit zero means the account and empty redemption slot checked against that finalized state root. Confirm
+the gate, seed and checkpoint yourself. The check does not authenticate the getter replies, establish
+ownership, check maker files or guarantee later availability. Exit 1 means the check failed.
+Exit 2 means a redemption key was verified at that block. Follow the recovery steps for the existing burn.
+A recorded key does not establish Bitcoin settlement. After a burn, still save the inputs in step 3.
+
 | Step | Command | Needs | Prints |
 |---|---|---|---|
 | 1. Burn, naming a key | `redeem-commit.sh <nft id> <secret file> [send]` | `KEY_FILE` of the NFT's owner | the key; with `send`, the transaction, then the key as the gate holds it |

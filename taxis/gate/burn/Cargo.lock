@@ -2742,6 +2742,7 @@ name = "taxis-gate-burn"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "alloy-trie",
  "anyhow",
  "hex",
  "k256",

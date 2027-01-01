@@ -370,3 +370,110 @@ fn the_placeholder_is_an_empty_kind_1_burn() {
     assert!(b.account_proof.is_empty() && b.storage_proof.is_empty());
     assert_eq!(b.signature, vec![0u8; 64]);
 }
+
+use taxis_gate_burn::preflight::{check, SlotState};
+
+#[tokio::test]
+async fn preflight_checks_absence_at_the_requested_block() {
+    let mut f = kind2();
+    // The real root branch has no child on this other seed's path.
+    let seed = B256::repeat_byte(2);
+    let slot = redeem_key_slot(seed);
+    let sp = &mut f.json["proof"]["storageProof"][0];
+    sp["key"] = json!(format!("{slot:#x}"));
+    sp["value"] = json!("0x0");
+    sp["proof"].as_array_mut().unwrap().truncate(1);
+    let n = kind2_node(&f);
+    assert_eq!(check(&n.url, BLOCK, f.root, f.pool, seed).await.unwrap(), SlotState::Empty);
+    assert_eq!(blocks_asked(&n), vec!["0x2a"; 4]);
+    let log = n.log.lock().unwrap();
+    assert_eq!(log[3], ("eth_getProof".into(), json!([f.pool.to_string(), [format!("{slot:#x}")], "0x2a"])));
+}
+
+#[tokio::test]
+async fn preflight_distinguishes_recorded_from_unverified() {
+    let f = kind2();
+    let n = kind2_node(&f);
+    assert_eq!(check(&n.url, BLOCK, f.root, f.pool, f.seed).await.unwrap(), SlotState::Recorded);
+    assert!(check(&n.url, BLOCK, B256::ZERO, f.pool, f.seed).await.is_err());
+    assert!(check(&n.url, BLOCK, f.root, Address::ZERO, f.seed).await.is_err());
+    assert!(check(&n.url, BLOCK, f.root, f.pool, B256::ZERO).await.is_err());
+    let legacy = kind1_node(&f);
+    assert!(check(&legacy.url, BLOCK, f.root, f.pool, f.seed).await.is_err());
+}
+
+#[tokio::test]
+async fn preflight_refuses_false_zero_truncation_and_missing_nodes() {
+    for case in 0..5 {
+        let mut f = kind2();
+        let p = &mut f.json["proof"];
+        let sp = &mut p["storageProof"][0];
+        sp["value"] = json!("0x0");
+        match case {
+            0 => (), // a complete inclusion proof with a false zero
+            1 => sp["proof"].as_array_mut().unwrap().truncate(1),
+            2 => sp["proof"] = json!([]),
+            3 => p["accountProof"] = Value::Null,
+            _ => p["storageProof"] = json!([]),
+        }
+        let n = kind2_node(&f);
+        assert!(check(&n.url, BLOCK, f.root, f.pool, f.seed).await.is_err(), "case {case}");
+    }
+}
+
+#[tokio::test]
+async fn preflight_never_falls_back_to_latest() {
+    let f = kind2();
+    let n = mock(|method, params| match method {
+        "eth_call" if params[0]["data"] == selector("KIND()") => word(2),
+        "eth_call" => word(1),
+        "eth_getProof" => json!({"error":{"code":-32603,"message":"maximum proof window"}}),
+        _ => panic!("unexpected call"),
+    });
+    let e = check(&n.url, BLOCK, f.root, f.pool, f.seed).await.unwrap_err();
+    assert!(e.to_string().contains("maximum proof window"));
+    assert_eq!(blocks_asked(&n), vec!["0x2a"; 4]);
+}
+
+#[tokio::test]
+async fn preflight_checks_returned_address_and_slot_even_when_the_nodes_match() {
+    for (field, expected) in [("address", "wrong gate"), ("key", "wrong slot")] {
+        let mut f = kind2();
+        let proof = &mut f.json["proof"];
+        if field == "address" {
+            proof["address"] = json!(Address::ZERO.to_string());
+        } else {
+            proof["storageProof"][0]["key"] = json!("0x0");
+        }
+        let n = kind2_node(&f);
+        let err = check(&n.url, BLOCK, f.root, f.pool, f.seed).await.unwrap_err();
+        assert_eq!(err.to_string(), expected);
+    }
+}
+
+#[tokio::test]
+async fn preflight_refuses_a_proven_account_without_code_despite_getter_replies() {
+    use alloy_trie::{proof::ProofRetainer, HashBuilder, Nibbles, TrieAccount};
+
+    let mut f = kind2();
+    let p = &mut f.json["proof"];
+    // Keep the fixture's real storage proof but authenticate a no-code account
+    // in a single-leaf state trie, so an account proof mismatch cannot mask this guard.
+    let account = TrieAccount {
+        storage_root: B256::from_str(p["storageHash"].as_str().unwrap()).unwrap(),
+        code_hash: keccak256([]),
+        ..Default::default()
+    };
+    let path = Nibbles::unpack(keccak256(f.pool));
+    let mut trie = HashBuilder::default().with_proof_retainer(ProofRetainer::from_iter([path]));
+    trie.add_leaf(path, &alloy_rlp::encode(account));
+    f.root = trie.root();
+    let nodes = trie.take_proof_nodes().into_nodes_sorted();
+    p["accountProof"] = json!([format!("{:#x}", nodes[0].1)]);
+    p["nonce"] = json!("0x0");
+    p["balance"] = json!("0x0");
+    p["codeHash"] = json!(account.code_hash.to_string());
+    let n = kind2_node(&f);
+    let err = check(&n.url, BLOCK, f.root, f.pool, f.seed).await.unwrap_err();
+    assert_eq!(err.to_string(), "gate has no code");
+}

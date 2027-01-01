@@ -2,6 +2,7 @@
 //! checks it natively first (so nothing is proven that the program would refuse), writes the program's input and
 //! runs it.
 //!
+//!   taxis-gate-host preflight --consensus-rpc <url> --execution-rpc <url> --pool <gate> --seed <seed> [--fork-witness <file>]
 //!   taxis-gate-host <mode> --elf <gate ELF> --consensus-rpc <url> --execution-rpc <url>
 //!       [--pool 0x.. --seed 0x.. --key <file with the redeemer's 32-byte secret, hex>]
 //!       [--nonce w0,w1,w2,w3] [--stdin-out <file>] [--other-groth16-key] [--save <file>] [--fork-witness <file>]
@@ -32,7 +33,8 @@
 //!
 //! --stdin-out and the proof file (gate-<mode>.proof.json) are written mode 0600 and never over an existing file.
 //!
-//! mode: `vkey` (print the program's vkey; --elf only), `inputs` (fetch and check, write --stdin-out), `execute`, `core`,
+//! mode: `preflight` (versioned gate RPC only, no key or ELF; exit 0 empty, 2 recorded, 1 check failed),
+//! `vkey` (print the program's vkey; --elf only), `inputs` (fetch and check, write --stdin-out), `execute`, `core`,
 //! `compressed`, `groth16`.
 //! A proving mode gives every thread of the prover a stack of 256 MiB (`THREAD_STACK`): SP1's own 2 MiB can be too
 //! little for a large proof.
@@ -44,6 +46,7 @@ use helios_consensus_core::{calc_sync_period, expected_current_slot, types::{Lig
 use helios_ethereum::rpc::{http_rpc::HttpRpc, ConsensusRpc};
 use serde_json::{json, Value};
 use sp1_sdk::{blocking::{ProveRequest, Prover, ProverClient}, Elf, HashableKey, ProvingKey, SP1Stdin};
+use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::{Instant, SystemTime};
 
@@ -354,12 +357,47 @@ async fn build(consensus: &str, execution: &str) -> Result<(GateInputs, u64, B25
 /// not memory: a stack is committed only as deep as its thread goes. A larger value already in the environment is kept.
 const THREAD_STACK: usize = 256 << 20;
 
-fn main() -> Result<()> {
+fn preflight_status(state: burn::preflight::SlotState, block: u64, root: B256, pool: Address, seed: B256) -> ExitCode {
+    match state {
+        burn::preflight::SlotState::Empty => {
+            println!("Verified an empty slot for gate {pool}, seed {seed} at finalized block {block} ({root}). RPC check only.");
+            ExitCode::SUCCESS
+        }
+        burn::preflight::SlotState::Recorded => {
+            eprintln!("Redemption key already recorded at finalized block {block}. Check recovery. This check does not verify Bitcoin settlement.");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn main() -> Result<ExitCode> {
     // first of all, while this is the only thread (see THREAD_STACK)
     if std::env::var("RUST_MIN_STACK").ok().and_then(|v| v.parse::<usize>().ok()).map_or(true, |v| v < THREAD_STACK) {
         std::env::set_var("RUST_MIN_STACK", THREAD_STACK.to_string());
     }
-    let mode = std::env::args().nth(1).context("mode: vkey | inputs | execute | core | compressed | groth16")?;
+    let mode = std::env::args().nth(1).context("mode: preflight | vkey | inputs | execute | core | compressed | groth16")?;
+    if mode == "preflight" {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        let mut seen = std::collections::HashSet::new();
+        for pair in args.chunks(2) {
+            ensure!(pair.len() == 2 && !pair[1].starts_with("--")
+                && matches!(pair[0].as_str(), "--pool" | "--seed" | "--execution-rpc" | "--consensus-rpc" | "--fork-witness")
+                && seen.insert(&pair[0]), "invalid or duplicate preflight option");
+        }
+        let pool = Address::from_str(&need("pool")?)?;
+        let seed = B256::from_str(&need("seed")?)?;
+        let (consensus, execution) = (need("consensus-rpc")?, need("execution-rpc")?);
+        return tokio::runtime::Runtime::new()?.block_on(async {
+            let (_, block, root) = build(&consensus, &execution).await?;
+            let state = burn::preflight::check(&execution, block, root, pool, seed).await?;
+            Ok(preflight_status(state, block, root, pool, seed))
+        });
+    }
+    run(mode)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run(mode: String) -> Result<()> {
     if mode == "vkey" {
         // the program's vkey: the `gateVkey` a pool for this build names
         let elf: &'static [u8] = Box::leak(std::fs::read(need("elf")?)?.into_boxed_slice());
@@ -482,4 +520,12 @@ fn main() -> Result<()> {
         Err(e) => bail!("verify: {e}"),
     }
     Ok(())
+}
+
+#[test]
+fn recorded_key_has_a_distinct_non_success_status() {
+    use burn::preflight::SlotState;
+    let status = |state| preflight_status(state, 42, B256::ZERO, Address::ZERO, B256::ZERO);
+    assert_eq!(status(SlotState::Empty), ExitCode::SUCCESS);
+    assert_eq!(status(SlotState::Recorded), ExitCode::from(2));
 }

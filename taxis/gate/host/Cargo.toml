@@ -8,6 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
+alloy-trie = { version = "0.9.9", features = ["ethereum"] }
 taxis-gate-core = { path = "../core", features = ["serde", "saved"] }
 helios-consensus-core = { git = "https://github.com/a16z/helios", tag = "0.12.1" }
 helios-ethereum = { git = "https://github.com/a16z/helios", tag = "0.12.1" }
