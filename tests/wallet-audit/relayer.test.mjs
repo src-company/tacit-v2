@@ -6,7 +6,7 @@
 // whatever its fee (wallet.js `tied`): the two spends name one nullifier, and the pool takes one of them.
 //   node tests/wallet-audit/relayer.test.mjs
 import assert from 'node:assert/strict';
-import { REORG_DEPTH } from '../../dapp/pool-v2/scan.js';
+import { REORG_DEPTH, WIDE_GAP } from '../../dapp/pool-v2/scan.js';
 import { poolKeys } from '../../dapp/pool-v2/keys.js';
 import { createPoolV2Wallet, HELD_MS } from '../../dapp/pool-v2/wallet.js';
 import { decodeTxCall } from '../../dapp/pool-v2/abi.js';
@@ -158,6 +158,33 @@ await t('a reload does not forget a spend on its way: the next spend takes its n
   const other = open(payeeRoot, chain, relayOf(() => 10n, () => ({ state: 'landed' })), { scanStore });
   await other.sync();
   assert.equal(other.balance(ETH), 0n);
+});
+
+await t('a wider scan can recover a missing payment input without sending or forgetting the first attempt', async () => {
+  for (const number of [29, WIDE_GAP + 10]) {
+    const chain = fakeChain(), scanStore = memStore();
+    chain.shield(5n, 500n, keys.depositInner(0));
+    chain.shield(6n, 100n, keys.depositInner(number));
+    chain.head = 8n;
+    const relay = relayOf(() => 10n, () => ({ state: 'queued' }));
+    const w = open(ROOT, chain, relay, { scanStore });
+    const send = w => w.send({ to: payee.address, asset: ETH, units: 90n });
+    await w.rescan({ gap: number + 1 });
+    await send(w);
+    const input = txs(relay)[0].nf[0];
+    await w.rescan();
+    assert.equal(w.balance(ETH), 500n);
+    await assert.rejects(send(w), { missingPaymentInputs: true });
+    await w.rescan({ gap: WIDE_GAP });
+    assert.equal(relay.sent.length, 1);
+    if (number > WIDE_GAP) {
+      await assert.rejects(send(w), { missingPaymentInputs: true });
+      assert.equal(relay.sent.length, 1);
+    } else {
+      await send(w);
+      assert.ok(txs(relay)[1].nf.includes(input));
+    }
+  }
 });
 
 await t('a short rescan cannot forget an earlier payment even if a different note covers the retry', async () => {

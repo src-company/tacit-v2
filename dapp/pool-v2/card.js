@@ -244,15 +244,24 @@ export function mountPoolV2Card(el, host = {}) {
 <form data-pv2="shield"><label for="pv2-sa">Shield ETH from your Ethereum wallet</label><div class="pv2-row"><input id="pv2-sa" name="amount" inputmode="decimal" placeholder="0.01" autocomplete="off"><button>Shield</button></div></form>
 <form data-pv2="send"><label for="pv2-to">Send privately to a pool v2 address</label><textarea id="pv2-to" name="to" placeholder="tacitp2:…"></textarea><div class="pv2-row"><input name="amount" inputmode="decimal" placeholder="0.01" autocomplete="off" aria-label="Amount to send in ETH"><button>Send</button></div><label class="pv2-self"><input type="checkbox" name="self"> Send it from my own Ethereum wallet (no relayer; you pay the gas, and your account shows as the sender)</label></form>
 <form data-pv2="withdraw"><label for="pv2-wd">Withdraw to an Ethereum address</label><input id="pv2-wd" name="to" placeholder="0x…" autocomplete="off"><div class="pv2-row"><input name="amount" inputmode="decimal" placeholder="0.01" autocomplete="off" aria-label="Amount to withdraw in ETH"><button>Withdraw</button></div><label class="pv2-self"><input type="checkbox" name="self"> Send it from my own Ethereum wallet (no relayer; you pay the gas, and your account shows as the sender)</label></form>
-<div class="pv2-st" data-pv2="status" role="status"></div>`;
+<div class="pv2-st" data-pv2="status" role="status" tabindex="-1"></div>`;
   const $ = (k) => card.querySelector(`[data-pv2="${k}"]`);
   let busy = false;
   const status = (text, err = false) => { const s = $('status'); s.textContent = text; s.classList.toggle('err', err); };
   const paint = () => { $('balance').textContent = formatUnits(w.balance(ETH)); };
   const refresh = async () => { await readShield(); await w.sync(); paint(); };
-  const run = (label, f) => async (ev) => {
+  function offerRecovery() {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.pv2 = 'recover-payment';
+    button.textContent = 'Look further for deposits';
+    button.addEventListener('click', recoverPayment);
+    $('status').append(' ', button);
+  }
+  const run = (label, f, { recovery = false } = {}) => async (ev) => {
     ev?.preventDefault?.();
     if (busy) return;
+    const restoreFocus = recovery && document.activeElement === ev.currentTarget;
     busy = true;
     card.querySelectorAll('button').forEach((b) => { b.disabled = true; });
     try {
@@ -261,11 +270,17 @@ export function mountPoolV2Card(el, host = {}) {
       try { await refresh(); } catch (e) {
         if (!done) throw e;
         status(done + ' Balance refresh failed. Refresh before making another payment.', true);
+        if (recovery) offerRecovery();
         return;
       }
       status(done);
-    } catch (e) { status((e?.message || String(e)) + (e?.ownAccount ? OWN_HINT : ''), true); } finally {
+    } catch (e) {
+      status((e?.message || String(e)) + (e?.ownAccount ? OWN_HINT : ''), true);
+      if (e?.missingPaymentInputs === true || recovery) offerRecovery();
+    } finally {
       busy = false; card.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+      // The status text replaced the focused scan button. Respect focus moved during the scan.
+      if (restoreFocus && document.activeElement === document.body) ($('recover-payment') ?? $('status')).focus();
     }
   };
 
@@ -280,9 +295,15 @@ export function mountPoolV2Card(el, host = {}) {
 
   $('copy').addEventListener('click', () => { navigator.clipboard?.writeText(w.address).then(() => status('Address copied'), () => status('Select the address and copy it', true)); });
   $('refresh').addEventListener('click', run('Reading pool v2…', async () => ''));
+  // A change in balance cannot tell us whether the earlier payment landed.
+  const scanFurther = () => w.rescan({ gap: WIDE_GAP });
+  const recoverPayment = run('Looking further for deposits…', async () => {
+    await scanFurther();
+    return 'Wider scan complete. Nothing was sent. Check the earlier payment before trying again.';
+  }, { recovery: true });
   $('further').addEventListener('click', run('Reading pool v2 from its first block…', async () => {
     const had = w.balance(ETH);
-    await w.rescan({ gap: WIDE_GAP });
+    await scanFurther();
     const more = w.balance(ETH) - had;
     return more > 0n ? `Found ${formatUnits(more)} ETH more` : 'Nothing more found';
   }));

@@ -15,7 +15,7 @@ const browser = await chromium.launch({
 
 async function mount(page, failure = '') {
   await page.evaluate(async failure => {
-    const { idbStore } = await import('/dapp/pool-v2/card.js');
+    const { idbStore, mountPoolV2Card } = await import('/dapp/pool-v2/card.js');
     const { createPoolV2Wallet } = await import('/dapp/pool-v2/wallet.js');
     const { poolKeys } = await import('/dapp/pool-v2/keys.js');
     const { decodeTxCall } = await import('/dapp/pool-v2/abi.js');
@@ -25,7 +25,9 @@ async function mount(page, failure = '') {
     const keys = poolKeys(root, at);
     const to = poolKeys(new Uint8Array(32).fill(8), at).address;
     const chain = fakeChain();
-    chain.shield(5n, 100n, keys.depositInner(0));
+    const { WIDE_GAP } = await import('/dapp/pool-v2/scan.js');
+    const number = failure === 'beyond' ? WIDE_GAP + 10 : failure === 'wide' ? 29 : 0;
+    chain.shield(5n, 100n, keys.depositInner(number));
     chain.shield(6n, 500n, keys.depositInner(1));
     chain.head = 8n;
     const db = idbStore('tacit-pool-v2', 'scan');
@@ -79,8 +81,26 @@ async function mount(page, failure = '') {
         return mode !== 'cancel';
       },
     });
-    await wallet.sync();
+    if (number) await wallet.rescan({ gap: number + 1 });
+    else await wallet.sync();
     if (wallet.balance(ETH) !== 600n) throw Error('unexpected opening balance');
+    window.openCard = async () => {
+      const { SEL } = await import('/dapp/pool-v2/abi.js');
+      const card = mountPoolV2Card(document.body.appendChild(document.createElement('main')), {
+        config: { ...at, chainId: Number(at.chainId), deployBlock: 3, layout: 'bls', api: 'mock' },
+        snarkjs: {}, getRoot: () => root, scanStore,
+        fetchRpc: async (_, init) => {
+          if (window.failScan) throw Error('synthetic scan failure');
+          const { method, params } = JSON.parse(init.body);
+          const result = params[0]?.data?.startsWith('0x' + SEL.unitOf)
+            ? '0x' + (10n ** 10n).toString(16).padStart(64, '0')
+            : await chain.rpc(method, params);
+          return { json: async () => ({ result }) };
+        },
+      });
+      window.narrowBalance = async () => { await card.wallet().rescan(); return card.wallet().balance(ETH); };
+      return to;
+    };
     window.observePayment = async () => {
       chain.transact(9n, lastTx);
       chain.head = 10n;
@@ -163,6 +183,59 @@ async function scenario(name, run) {
 }
 const pay = (page, fee, action = 'queue') => page.evaluate(([f, a]) => window.pay(f, a), [fee, action]);
 try {
+  for (const fixture of ['wide', 'beyond']) {
+    await scenario(fixture === 'wide' ? 'failed scan then recovered input' : 'failed scan then input still out of range', async (open, events) => {
+      const a = await open(fixture);
+      assert.equal(await pay(a, 10, 'lost'), 'lost');
+      const before = await a.evaluate(() => window.journalInputs());
+      const to = await a.evaluate(() => window.openCard());
+      const form = a.locator('[data-pv2="send"]');
+      const action = a.locator('[data-pv2="recover-payment"]');
+      const status = a.locator('[data-pv2="status"]');
+      const ready = () => a.waitForSelector('[data-pv2="send"] button:enabled', { timeout: 3000 });
+      await ready();
+      assert.equal(await a.evaluate(() => window.narrowBalance()), 500n);
+      await a.fill('#pv2-to', to);
+      await form.locator('button').click();
+      await ready();
+      assert.match(await status.textContent(), /Enter an amount/);
+      assert.equal(await action.count(), 0);
+      const amount = form.locator('input[name=amount]');
+      await amount.fill('0.00000090');
+      await form.locator('button').click();
+      await ready();
+      assert.match(await status.textContent(), /missing the notes/);
+      await a.evaluate(() => { window.failScan = true; });
+      await action.focus();
+      await a.keyboard.press('Enter');
+      await ready();
+      assert.match(await status.textContent(), /synthetic scan failure/);
+      assert.equal(await action.evaluate(b => b === document.activeElement), true);
+      assert.deepEqual(await a.evaluate(() => window.journalInputs()), before);
+      assert.equal(events.length, 1);
+      await a.evaluate(() => { window.failScan = false; });
+      await a.keyboard.press('Enter');
+      await ready();
+      assert.match(await status.textContent(), /Wider scan complete. Nothing was sent/);
+      assert.equal(await action.count(), 0);
+      assert.equal(await status.evaluate(s => s === document.activeElement), true);
+      assert.equal(await a.inputValue('#pv2-to'), to);
+      assert.equal(await amount.inputValue(), '0.00000090');
+      const balance = a.locator('[data-pv2="balance"]');
+      assert.equal(await balance.textContent(), fixture === 'wide' ? '0.000006' : '0.000005');
+      if (fixture === 'beyond') {
+        await form.locator('button').click();
+        await ready();
+        assert.match(await status.textContent(), /missing the notes/);
+        assert.equal(await action.count(), 1);
+      }
+      assert.deepEqual(await a.evaluate(() => window.journalInputs()), before);
+      assert.equal(events.length, 1);
+      // A separate wallet with the original deposit range can still retry safely.
+      await pay(await open(fixture), 12);
+      return 'retry';
+    });
+  }
   await scenario('same tab warns before an additional payment', async (open, events) => {
     const a = await open();
     assert.equal(await pay(a, 10, 'cancel'), 'cancelled');
