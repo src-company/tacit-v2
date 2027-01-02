@@ -20,7 +20,7 @@ ETH_RPC_URL=unused
 PAYER_WALLET=payer
 KEEPALIVE=$RT/keepalive
 KEYS=$RT
-RELAY=mock
+RELAY=0x1111111111111111111111111111111111111111
 setsid() { return 0; }
 flock() { return 0; }
 sleep() { if [ "$1" = 240 ]; then exit 0; fi; }
@@ -29,7 +29,23 @@ cast() {
     call)
       case "$5" in
         nftOf*) cat "$RT/issued" ;;
-        pendingOf*) printf '1\n2\n3\n4\n5\n6\n%s\n' "$(cat "$RT/state/OKEY")" ;;
+        pendingOf*)
+          [ "$5" = 'pendingOf(bytes32)' ] || exit 91
+          [ "$6" = "$(cat "$RT/state/PAYID")" ] || exit 91
+          if [ -f "$RT/race" ]; then echo 101 > "$RT/issued"; fi
+          cat "$RT/pending" ;;
+        relay*) echo "$RELAY" ;;
+        canonicalSince*)
+          [ "$4" = "$RELAY" ] && [ "$6" = "0x$(printf '%064x' 11)" ] || exit 91
+          cat "$RT/since" ;;
+        finalize*)
+          echo simulate >> "$RT/actions"
+          if [ -f "$RT/wait" ]; then
+            cat "$RT/wait" >&2
+            mv "$RT/wait" "$RT/waited"
+            return 1
+          fi
+          if [ -e "$RT/bad-simulation" ]; then echo 0x00; else echo 0x; fi ;;
         record*) cat "$RT/record" ;;
         idOf*) [ "$7" = 7 ] && echo "101 [1.01e2]" ;;
         *) echo 1 ;;
@@ -95,6 +111,12 @@ class Spend(unittest.TestCase):
         self.words = [bytes.fromhex(FUND)[::-1].hex(), f"{7:064x}", f"{10000:064x}",
                       f"{42:064x}", seed, key, "cd" * 32, f"{1:064x}"]
         (self.root / "issued").write_text("101 [1.01e2]")
+        self.pending = [f"{n:064x}" for n in [1, 2, 50, 4, 7, 10000]] + [
+            key, f"{11:064x}", "0"*64, self.words[0]]
+        (self.root / "pending").write_text("0x" + "".join(self.pending))
+        (self.root / "since").write_text(f"0x{4:064x}")
+        self.actions = self.root / "actions"
+        self.actions.touch()
         self.record()
         for name, value in dict(TXID=FUND, PAYID=payment, SEED="0x" + seed, ERC20="token",
                                 GATE="gate", OKEY="0x" + key, NFT="101",
@@ -227,6 +249,118 @@ class Spend(unittest.TestCase):
         self.saved()
         self.run_driver(True)
         self.assertEqual((self.state / "PAYID").read_text().strip(), self.payment)
+
+    def pending_run(self, marker=True):
+        (self.state / "14-finalize.done").unlink()
+        (self.state / "NFT").unlink()
+        if not marker:
+            (self.state / "13-show.done").unlink()
+        (self.root / "issued").write_text("0")
+        self.saved()
+        for name in ("show", "finalize"):
+            f = self.root / (name + ".sh")
+            f.write_text(f'#!/bin/sh\necho {name} >> "$RT/actions"\necho 101 > "$RT/issued"\n')
+            f.chmod(0o700)
+
+    def stopped(self):
+        self.assertEqual(self.run_driver(False), "")
+        self.assertEqual(self.actions.read_text(), "")
+        self.assertEqual((self.state / "TXID").read_text(), FUND)
+        self.assertEqual((self.state / "PAYID").read_text(), self.payment)
+        self.assertFalse((self.state / "14-finalize.done").exists())
+
+    def test_interrupted_after_marker_and_recovered_externally(self):
+        self.pending_run()
+        (self.root / "since").write_text("0x" + "0"*64)
+        self.stopped()
+        self.assertIn("Interrupted", (self.state / "FAILED").read_text())
+        self.assertTrue((self.state / "13-show.done").exists())
+        # The same payment was shown again, with a new canonical date.
+        self.pending[3] = f"{8:064x}"
+        (self.root / "since").write_text("0x" + self.pending[3])
+        (self.root / "pending").write_text("0x" + "".join(self.pending))
+        (self.state / "FAILED").unlink()
+        self.run_driver(True)
+        self.assertEqual(self.actions.read_text().splitlines(), ["simulate", "finalize"])
+
+    def test_returned_block_before_marker(self):
+        self.pending_run(marker=False)
+        (self.root / "since").write_text(f"0x{8:064x}")
+        self.stopped()
+        self.assertIn("Interrupted", (self.state / "FAILED").read_text())
+        self.assertFalse((self.state / "13-show.done").exists())
+
+    def test_absent_after_marker(self):
+        self.pending_run()
+        (self.root / "pending").write_text("0x" + "0"*640)
+        self.stopped()
+        self.assertIn("No pending payment", (self.root / "logs/driver.log").read_text())
+
+    def test_issued_between_reads(self):
+        self.pending_run()
+        (self.root / "race").touch()
+        (self.root / "pending").write_text("0x" + "0"*640)
+        self.run_driver(True)
+        # The second issuance read must catch the race within this attempt.
+        self.assertNotIn("step 14-finalize (try", (self.root / "logs/driver.log").read_text())
+        self.assertEqual(self.actions.read_text(), "")
+        self.assertEqual((self.state / "NFT").read_text().strip(), "101")
+
+    def test_failed_pending_read_before_marker(self):
+        self.pending_run(marker=False)
+        (self.root / "pending").unlink()
+        self.stopped()
+
+    def test_malformed_pending_before_marker(self):
+        self.pending_run(marker=False)
+        (self.root / "pending").write_text("0x00")
+        self.stopped()
+
+    def test_bad_relay_read(self):
+        self.pending_run()
+        (self.root / "since").write_text("")
+        self.stopped()
+        self.assertNotIn("Interrupted", (self.state / "FAILED").read_text())
+
+    def test_wrong_pending_outpoint(self):
+        self.pending_run()
+        self.pending[4] = f"{8:064x}"
+        (self.root / "pending").write_text("0x" + "".join(self.pending))
+        self.stopped()
+
+    def test_normal_wait_before_issue(self):
+        self.pending_run(marker=False)
+        (self.root / "wait").write_text("TooSoon")
+        self.run_driver(True)
+        self.assertEqual(self.actions.read_text().splitlines(), ["simulate", "simulate", "finalize"])
+
+    def test_candidate_before_marker_can_still_be_shown(self):
+        self.pending_run(marker=False)
+        (self.root / "pending").rename(self.root / "accepted")
+        (self.root / "pending").write_text("0x" + "0"*640)
+        (self.root / "show.sh").write_text(
+            '#!/bin/sh\n[ "$2" = "' + FUND + '" ] || exit 1\n'
+            'echo show >> "$RT/actions"\nmv "$RT/accepted" "$RT/pending"\n'
+            'echo "payment in block 50, place 1, output 7, 10000 sats; relay tip 55"\n')
+        self.run_driver(True)
+        self.assertEqual(self.actions.read_text().splitlines(), ["show", "simulate", "finalize"])
+
+    def test_malformed_simulation_never_submits(self):
+        self.pending_run()
+        (self.root / "bad-simulation").touch()
+        self.run_driver(False)
+        self.assertEqual(self.actions.read_text().splitlines(), ["simulate"]*3)
+        self.assertFalse((self.state / "14-finalize.done").exists())
+
+    def test_wrong_pending_identity(self):
+        self.pending_run()
+        for index in (0, 3, 5, 6, 7, 9):
+            with self.subTest(index=index):
+                words = self.pending.copy()
+                words[index] = "0"*64 if index in (0, 3, 7) else f"{19:064x}"
+                (self.root / "pending").write_text("0x" + "".join(words))
+                self.stopped()
+                (self.state / "FAILED").unlink()
 
     def test_empty_finalization_read(self):
         self.resume_show()

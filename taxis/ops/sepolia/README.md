@@ -289,6 +289,26 @@ Foundry's `cast` to exercise this step with simulated reads and sends.
 | `20-export`, `21-open` | `export`; `checker-fetch.sh` for both files, `open-prep.sh`, `taxis open` | |
 | `22-spend` | `signet-wallet.sh`, `spend-bitcoind.sh` back to the paying wallet | one confirmation of a spend of the shown output |
 
+A saved `PAYID` alone does not prove the showing landed. Step 13 can learn the output index before
+the gate accepts the payment. When resuming with a payment id, the driver checks the pending record
+against the original funding outpoint, amount and lock. An unreadable record stops that attempt.
+Before step 13 completes, an empty record still permits the normal showing of the original payment.
+
+After `13-show.done`, step 14 checks again before each finalization attempt. If the record disappears,
+it checks for issuance again. If neither record is visible, the step retries only when the attempt
+lasted less than ten minutes and fewer than three attempts have run. Otherwise it writes `FAILED`.
+Check node sync and the gate's `Shown`, `Expired` and `Deposited` events. If the relay's canonical date
+changed, even if the block returned, the driver stops immediately with `Interrupted`. The pending
+record and relay date are separate reads. A lagging node or a new showing between reads can also
+cause a mismatch. Check the original outpoint and current gate state before clearing `FAILED`.
+The driver does not expire or re-show a completed step automatically. If the same payment was
+shown again, it reads the new record on restart.
+Keep the original funding transaction and markers. Do not pay again.
+
+While pending, a read-only simulation must succeed before the driver invokes `finalize.sh`. A wait,
+shallow relay, quarantine, full issuance window or failed simulation causes another check within the
+existing polling budget. Reads can race with chain changes. The gate still checks the transaction.
+
 If someone finalized while the driver was down, step 14 reads the issued NFT directly from the gate.
 It checks the lock receipt against the saved funding transaction, seed, output key, amount and class, and
 checks that the outpoint identifies that NFT. It restores a missing `PAYID` from the transaction and output

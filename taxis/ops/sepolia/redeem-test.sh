@@ -551,7 +551,6 @@ issued_id() {
   [[ "$id" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
   echo "$id"
 }
-p_shown() { have PAYID && same "$(c "$GATE" "pendingOf(bytes32)(address,uint48,uint64,uint64,uint32,uint64,bytes32,bytes32,bytes32,bytes32)" "$(val PAYID)" | sed -n 7p)" "$(val OKEY)"; }
 # the payment's id as the gate makes it: keccak256(abi.encode(txid in Bitcoin's internal byte order, vout))
 pay_id() {
   local internal encoded
@@ -562,18 +561,60 @@ pay_id() {
   [[ "$encoded" =~ ^0x[0-9a-f]{128}$ ]] || return 1
   cast keccak "$encoded"
 }
+# A PAYID can be saved from show.sh's proof output before the gate accepts it.
+# Only a full zero tuple means absent. Never turn a failed read into permission to send.
+# As in reconcile_issue, read static ABI words without cast's decimal annotations.
+show_state() {
+  local payment key txid raw fields since hash vout expected relay current
+  SHOW_STATE=unknown
+  if [ "$#" = 1 ]; then payment=$1; else payment=$(val PAYID) || return 1; fi
+  key=$(val OKEY) && txid=$(val TXID) || return 1
+  [[ "$payment" =~ ^0x[0-9a-f]{64}$ && "$txid" =~ ^[0-9a-f]{64}$ && "$key" =~ ^0x[0-9a-fA-F]{64}$ ]] || return 1
+  raw=$(c "$GATE" "pendingOf(bytes32)" "$payment") || return 1
+  [[ ${#raw} -eq 642 && "$raw" =~ ^0x[0-9a-fA-F]+$ ]] || { echo "invalid pendingOf response"; return 1; }
+  if [[ "$raw" =~ ^0x0+$ ]]; then SHOW_STATE=absent; return 0; fi
+  fields=$(python3 -I -c '
+import re, sys
+raw, txid, key, sats = sys.argv[1:]
+to, at, height, since, vout, amount, output, block, _, tx = re.findall(".{64}", raw[2:].lower())
+if not (0 < int(to,16) < 2**160 and 0 < int(at,16) < 2**48 and int(height,16) < 2**64
+        and 0 < int(since,16) < 2**64 and int(vout,16) < 2**32 and 0 < int(amount,16) == int(sats) < 2**64
+        and int(block,16) and int(output,16) and "0x"+output == key.lower() and bytes.fromhex(tx)[::-1].hex() == txid):
+    sys.exit("pending payment does not match this run")
+print("0x"+since, "0x"+block, int(vout,16))
+' "$raw" "$txid" "$key" "$SATS") || return 1
+  read -r since hash vout <<<"$fields" || return 1
+  expected=$(pay_id "$txid" "$vout") || return 1
+  [ "$expected" = "$payment" ] || { echo "pending outpoint disagrees with PAYID"; return 1; }
+  relay=$(c "$LOCKS" "relay()(address)") || return 1
+  [[ "$relay" =~ ^0x[0-9a-fA-F]{40}$ && "$relay" != "$ZERO20" ]] && same "$relay" "$RELAY" || {
+    echo "cannot confirm the locks relay"; return 1;
+  }
+  current=$(c "$relay" "canonicalSince(bytes32)" "$hash") || return 1
+  [[ "$current" =~ ^0x[0-9a-fA-F]{64}$ ]] || { echo "invalid canonicalSince response"; return 1; }
+  # A block that returned to the relay has a different date too.
+  same "$current" "$since" || fail "Interrupted: relay date changed for $payment. Check the original outpoint and gate history before recovery. Do not pay again."
+  SHOW_STATE=pending
+}
 s_show() {
   local i out vout id
   for ((i = 0; i < 480; i++)); do
     id=$(issued_id) || return 1
     if [ "$id" != 0 ]; then echo "issued already"; return 0; fi
-    p_shown && return 0
+    if have PAYID; then
+      show_state || return 1
+      [ "$SHOW_STATE" = pending ] && return 0
+    fi
     out=$(as deployer "$OPS/show.sh" "$(val OKEY)" "$(val TXID)" 2>&1)
     vout=$(sed -n 's/^payment in block [0-9]*, place [0-9]*, output \([0-9]*\),.*/\1/p' <<<"$out")
     if [ -n "$vout" ]; then
       save_payment "$(val TXID)" "$vout" || return 1
       echo "$out" | cut -c1-300
-      for _ in 1 2 3 4 5 6; do p_shown && { say "shown: payment id $(val PAYID)"; return 0; }; sleep 10; done
+      for _ in 1 2 3 4 5 6; do
+        show_state || return 1
+        [ "$SHOW_STATE" = pending ] && { say "shown: payment id $(val PAYID)"; return 0; }
+        sleep 10
+      done
     fi
     [ $((i % 10)) = 0 ] && say "not shown yet (relay tip $(w "$RELAY" "tipHeight()(uint256)"), signet $($BITCOIN_CLI getblockcount)): $(tail -n 2 <<<"$out" | tr '\n' ' ' | cut -c1-200)"
     sleep 60
@@ -620,7 +661,7 @@ print(int(out, 16))
 }
 
 s_finalize() {
-  local i out id
+  local i out id payment
   for ((i = 0; i < 480; i++)); do
     id=$(issued_id) || return 1
     if [ "$id" != 0 ]; then
@@ -628,8 +669,22 @@ s_finalize() {
       say "issued: NFT $id, payment $(val PAYID)"
       return 0
     fi
-    have PAYID || return 1
-    out=$(as deployer "$OPS/finalize.sh" "$(val PAYID)" 2>&1)
+    payment=$(val PAYID) || { echo "missing PAYID after showing, check the original payment"; return 1; }
+    show_state "$payment" || return 1
+    if [ "$SHOW_STATE" = absent ]; then
+      # Someone could have issued between the two reads. Reconcile before stopping.
+      id=$(issued_id) || return 1
+      if [ "$id" != 0 ]; then reconcile_issue "$id"; return $?; fi
+      echo "No pending payment or NFT after showing. Check RPC sync and Shown/Expired history. Do not pay again."
+      return 1
+    fi
+    # Simulate first. Waits, quarantine, depth and capacity can all change between polls.
+    if out=$(cast call --rpc-url "$ETH_RPC_URL" "$GATE" "finalize(bytes32)" "$payment" 2>/dev/null); then
+      [ "$out" = 0x ] || { echo "invalid finalize simulation response"; return 1; }
+      out=$(as deployer "$OPS/finalize.sh" "$payment" 2>&1)
+    else
+      out="simulation refused or RPC unavailable, no submission. Rechecking the payment."
+    fi
     [ $((i % 10)) = 0 ] && say "finalize: $(tail -n 3 <<<"$out" | tr '\n' ' ' | cut -c1-240)"
     sleep 45
   done
