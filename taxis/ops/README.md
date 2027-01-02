@@ -58,7 +58,7 @@ and a public node behind a load balancer can answer the second one's nonce from 
 then stops with `nonce too low` after its first transaction landed. Run it again; it repeats the first (an `approve`)
 and goes on.
 
-`lock-state.sh <seed>` prints everything the chain holds about a lock at any time: its state, makers, notes, vouches,
+`lock-state.sh <seed>` prints the lock details: its state, makers, notes, vouches,
 output key, reservation and NFT. For a drawn lock it also shows how many shares and vouches are in,
 their last allowed blocks and how many blocks remain after the reported Ethereum head. For example:
 
@@ -70,6 +70,28 @@ vouches 0/2 by block 17200 (3601 blocks left at block 13599)
 The transaction must land by the indicated block. Once that block is mined an unfinished window shows
 as closed. A vouch window can outlast the share window; it cannot make up for a missing share.
 Run `bash taxis/ops/lock-state.test.sh` from the repository root for the offline checks.
+
+### Check a payment after showing it
+
+Run `taxis/ops/payment-state.sh <payment id> [output key]` from the repository root with `GATE` and
+`ETH_RPC_URL`. Use the 0x-prefixed 32-byte payment id from `show.sh` or the gate's `Shown` event, not a Bitcoin
+transaction id. The optional output key comes from `lock-state.sh`. This reads one finalized Ethereum snapshot
+using Node 18+ and local `cast keccak`. No signing key or Bitcoin node is needed. Check the reported chain and gate.
+The RPC provider sees the queries and must support finalized blocks and canonical block-hash reads (EIP-1898).
+A failed or inconsistent read exits nonzero without falling back to latest. Exit zero means a report, not permission to send.
+
+- **Pending.** The clock starts at showing. The report compares the relay height, tip quarantine, elapsed time
+  and next rolling 24-hour slot against the gate's settings. Times are Unix seconds. Conditions can change after
+  the snapshot and a recipient contract can still refuse the NFT.
+- **Interrupted.** A changed canonical-since value invalidates that showing even if the block came back. Check
+  the original outpoint and the gate's `Expired` and `Shown` history before considering recovery. This command
+  never expires, resubmits or finalizes anything.
+- **No current record.** The payment may never have been shown, may have expired, or may be newer than the
+  finalized block. A reservation alone cannot prove funding. Do not infer that another payment is needed.
+- **Issued.** Supply the output key to reconcile the payment with the permanent NFT record. It survives a
+  burn, so issuance alone says nothing about current ownership, wrapping or Bitcoin settlement.
+
+Run `node --test taxis/ops/payment-state.test.mjs` for offline checks.
 
 ## Seat holder (once)
 
