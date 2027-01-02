@@ -92,8 +92,25 @@ node tests/pool-v2-poseidon2.test.mjs
 Expect five artifact checks, two verifier files, four Taxis checks and 144 JavaScript vectors.
 Without the circuit builds, Poseidon2 skips `perm3` and `perm4` and reports zero circuit vectors even on success.
 
-The wallet and relay suites depend on files from the Tacit web application, including `dapp/vendor/*.min.js` bundles and wallet modules alongside `dapp/pool-v2`.
-This repository omits those dependencies. The four checks above do not exercise the wallet end to end.
+#### Offline wallet audit
+
+The [wallet audit tests](tests/wallet-audit/) use the web modules and vendor bundles checked into `dapp/`.
+From the repository root, run each file in a separate process (tested with Node.js 25.2.1 and Git). No npm install or Classic checkout is needed.
+
+```sh
+(
+  for suite in tests/wallet-audit/*.test.mjs; do
+    echo "$suite"
+    node "$suite" || exit 1
+  done
+)
+```
+
+The loop stops on the first failure. On a clean public clone, expect 12 suites to pass (134 cases from the shared harness and 15 from `node:test`).
+[The historical comparison](tests/wallet-audit/main-vs-audit.test.mjs) prints a skip and exits successfully when either referenced commit is unavailable. Count that separately.
+
+The [harness](tests/wallet-audit/harness.mjs) simulates the chain, prover and relayer. These checks require no wallet credentials and do not establish live settlement.
+The glob excludes `live-sepolia.mjs`.
 
 #### Swap wallet checks
 
