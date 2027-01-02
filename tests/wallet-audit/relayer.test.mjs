@@ -6,7 +6,7 @@
 // whatever its fee (wallet.js `tied`): the two spends name one nullifier, and the pool takes one of them.
 //   node tests/wallet-audit/relayer.test.mjs
 import assert from 'node:assert/strict';
-import { REORG_DEPTH } from '../../dapp/pool-v2/scan.js';
+import { REORG_DEPTH, Scanner } from '../../dapp/pool-v2/scan.js';
 import { poolKeys } from '../../dapp/pool-v2/keys.js';
 import { createPoolV2Wallet, HELD_MS } from '../../dapp/pool-v2/wallet.js';
 import { decodeTxCall } from '../../dapp/pool-v2/abi.js';
@@ -517,6 +517,193 @@ await t('two payments the chain reverted are both to be replaced: a spend from t
   await assert.rejects(w.send({ to: payee.address, asset: ETH, units: 250n, self }), (e) => e.held === true);
   const again = await w.send({ to: payee.address, asset: ETH, units: 150n, self });
   for (const old of txs(relay)) assert.ok(old.nf.some((nf) => again.tx.nf.includes(nf)), 'each reverted payment shares a note with the retry');
+});
+
+await t('expired session cannot hand off a relay or self payment, even after the journal write', async () => {
+  for (const self of [null, { from: '0x' + '41'.repeat(20) }]) {
+    for (const stop of ['start', 'confirm', 'prove', 'journal']) {
+      const chain = threeNotes(), scanStore = memStore(), relay = relayOf(() => 10n, () => ({ state: 'landed' }));
+      let expired = stop === 'start', proofs = 0, writes = 0;
+      const save = scanStore.set;
+      scanStore.set = async (key, bytes) => {
+        await save(key, bytes);
+        if (key.startsWith('pool-v2-tied:') && ++writes === 1 && stop === 'journal') expired = true;
+      };
+      const w = open(ROOT, chain, relay, {
+        scanStore,
+        assertCurrent() { if (expired) throw Error('expired session'); },
+        confirm: async () => { if (stop === 'confirm') expired = true; return true; },
+        prove: async (input) => { proofs++; if (stop === 'prove') expired = true; return stubProve(input); },
+      });
+      if (expired) {
+        await assert.rejects(w.sync(), /expired session/);
+        expired = false;
+      }
+      await w.sync();
+      expired = stop === 'start';
+      const balance = w.balance(ETH);
+      await assert.rejects(w.withdraw({ recipient: '0x' + '31'.repeat(20), asset: ETH, units: 90n, self }), /expired session/);
+      assert.equal(proofs, ['prove', 'journal'].includes(stop) ? 1 : 0);
+      assert.equal(writes, stop === 'journal' ? 2 : 0);
+      assert.equal(relay.sent.length, 0);
+      assert.equal(w.balance(ETH), balance);
+      assert.equal(w.notes(ETH).some(n => n.pending), false);
+      const reopened = open(ROOT, chain, relay, { scanStore });
+      await reopened.sync();
+      assert.equal(reopened.balance(ETH), balance);
+    }
+  }
+});
+
+await t('a concurrent refresh invalidates confirmation and never submits the old quote', async () => {
+  const chain = threeNotes(), relay = relayOf(() => 10n, () => ({ state: 'landed' }));
+  const w = open(ROOT, chain, relay, { confirm: async () => {
+    await w.sync();
+    return true;
+  } });
+  await assert.rejects(big(w), /refreshed during confirmation/);
+  assert.equal(relay.sent.length, 0);
+  await w.sync();
+  assert.equal(w.balance(ETH), 1000n);
+});
+
+await t('a rescan waits for a verified root and excludes overlapping writes', async () => {
+  const chain = threeNotes();
+  let unavailable = false, attempts = 0;
+  const w = open(ROOT, chain, {}, { rpc: async (method, params) => {
+    if (unavailable && method === 'eth_call') { attempts++; return '0x'; }
+    return chain.rpc(method, params);
+  } });
+  await w.sync();
+  unavailable = true;
+  const before = w.notes(ETH);
+  const scan = w.rescan();
+  assert.throws(() => w.shieldCall(ETH, 1n, 1n), /busy/);
+  assert.throws(() => w.reserveInner(), /busy/);
+  await assert.rejects(w.sync(), /busy/);
+  await assert.rejects(scan, /verify the pool root/);
+  assert.equal(attempts, 2);
+  assert.deepEqual(w.notes(ETH), before);
+  unavailable = false;
+  await w.rescan();
+  assert.deepEqual(w.notes(ETH), before);
+});
+
+await t('expiry during apply keeps the previous scan and does not start a replay until a new sync', async () => {
+  const chain = threeNotes();
+  let expired = false, lateReads = 0;
+  const w = open(ROOT, chain, {}, {
+    assertCurrent() { if (expired) throw Error('expired during apply'); },
+    rpc: (...args) => { if (expired) lateReads++; return chain.rpc(...args); },
+  });
+  await w.sync();
+  const before = w.notes(ETH);
+  chain.shield(10n, 123n, keys.depositInner(3));
+  chain.head = 11n;
+  const apply = Scanner.prototype.apply, clock = performance.now.bind(performance);
+  try {
+    Scanner.prototype.apply = function (event) {
+      apply.call(this, event);
+      expired = true;
+    };
+    performance.now = () => clock() + (expired ? 1000 : 0);
+    await assert.rejects(w.sync(), /expired during apply/);
+    assert.equal(lateReads, 0);
+    assert.deepEqual(w.notes(ETH), before);
+    assert.equal(w.nextDeposit(), 3);
+    assert.equal(w.block, 9n);
+    assert.throws(() => w.reserveInner(), /Scan the pool again/);
+  } finally {
+    delete performance.now;
+    Scanner.prototype.apply = apply;
+  }
+  expired = false;
+  await w.sync();
+  assert.equal(w.balance(ETH), 1123n);
+  assert.equal(w.nextDeposit(), 4);
+});
+
+await t('a pending note stays unavailable while the scan that spends it is saved', async () => {
+  const chain = threeNotes(), scanStore = memStore(), relay = relayOf(() => 10n, () => ({ state: 'queued' }));
+  const w = open(ROOT, chain, relay, { scanStore });
+  await w.withdraw({ recipient: '0x' + '31'.repeat(20), asset: ETH, units: 90n });
+  const available = w.balance(ETH);
+  chain.transact(10n, txs(relay)[0]);
+  chain.head = 11n;
+  const save = scanStore.set, observed = [];
+  scanStore.set = async (key, bytes) => {
+    if (key.startsWith('pool-v2-scan:')) observed.push(w.balance(ETH));
+    await save(key, bytes);
+  };
+  await w.sync();
+  assert.deepEqual(observed, [available]);
+  assert.equal(w.balance(ETH), available);
+});
+
+await t('invalid payment inputs still throw before the asynchronous spend begins', async () => {
+  const w = open(ROOT, threeNotes(), {});
+  assert.throws(() => w.send({ to: w.short, asset: ETH, units: 1n }), /short address/);
+  assert.throws(() => w.withdraw({ recipient: '0x' + '31'.repeat(20), asset: ETH, units: 'bad' }), SyntaxError);
+  await w.sync();
+});
+
+await t('a rejected root and failed replays keep the first complete view until recovery', async () => {
+  const chain = threeNotes();
+  let fail = false, mismatch = false;
+  const w = open(ROOT, chain, {}, { rpc: async (method, params) => {
+    if (mismatch && method === 'eth_call') {
+      mismatch = false;
+      fail = true;
+      return '0x' + 'ff'.repeat(32);
+    }
+    if (fail && method === 'eth_blockNumber') throw Error('replay offline');
+    return chain.rpc(method, params);
+  } });
+  await w.sync();
+  const before = w.notes(ETH);
+  chain.shield(10n, 123n, keys.depositInner(3));
+  chain.head = 11n;
+  mismatch = true;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(w.sync(), /replay offline/);
+    assert.deepEqual(w.notes(ETH), before);
+    assert.equal(w.nextDeposit(), 3);
+    assert.equal(w.block, 9n);
+    assert.throws(() => w.shieldCall(ETH, 1n, 1n), /Scan the pool again/);
+    assert.throws(() => w.reserveInner(), /Scan the pool again/);
+  }
+  fail = false;
+  await w.sync();
+  assert.equal(w.balance(ETH), 1123n);
+  assert.equal(w.reserveInner().deposit, 4);
+});
+
+await t('expiry during encryption or while opening storage prevents scan writes', async () => {
+  for (const stage of ['encrypt', 'open']) {
+    const scanStore = memStore(), subtle = crypto.subtle, encrypt = subtle.encrypt;
+    let expired = false, attempts = 0, writes = 0;
+    scanStore.set = async (key, bytes, guard) => {
+      attempts++;
+      if (stage === 'open') expired = true;
+      guard?.();
+      writes++;
+    };
+    const w = open(ROOT, threeNotes(), {}, {
+      scanStore, assertCurrent() { if (expired) throw Error('expired at save'); },
+    });
+    try {
+      subtle.encrypt = async (...args) => {
+        const result = await encrypt.apply(subtle, args);
+        if (stage === 'encrypt') expired = true;
+        return result;
+      };
+      await assert.rejects(w.sync(), /expired at save/);
+      assert.equal(attempts, stage === 'encrypt' ? 0 : 1);
+      assert.equal(writes, 0);
+    } finally {
+      delete subtle.encrypt;
+    }
+  }
 });
 
 done('relayer');

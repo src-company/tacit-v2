@@ -70,10 +70,16 @@ export class Tree {
     return index;
   }
   settle() {
+    for (const _ of this.settleSteps()) { /* synchronous callers drain all levels */ }
+  }
+  *settleSteps() {
     if (this.dirty === null) return;
     let lo = this.dirty >> 1n, hi = (this.next - 1n) >> 1n;
     for (let level = 1; level <= DEPTH; level++, lo >>= 1n, hi >>= 1n) {
-      for (let i = lo; i <= hi; i++) this.levels[level].set(i, h2(TAG.NODE, this.node(level - 1, 2n * i), this.node(level - 1, 2n * i + 1n)));
+      for (let i = lo; i <= hi; i++) {
+        this.levels[level].set(i, h2(TAG.NODE, this.node(level - 1, 2n * i), this.node(level - 1, 2n * i + 1n)));
+        yield;
+      }
     }
     this.dirty = null;
   }

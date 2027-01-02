@@ -57,7 +57,7 @@ const NOT_BY_WIDTH = /pruned|unavailable|rate.?limit|too many requests|quota|una
  * A read the node refuses because it has not reached those blocks yet is asked once more for HEAD_SLACK blocks fewer and the scan ends
  * there: `upTo` on the result is the last block read, from which the next scan goes on (Scanner.sync throws when that is far from the head).
  */
-export async function readLogs(rpc, pool, from, to, step = LOG_STEP) {
+export async function readLogs(rpc, pool, from, to, step = LOG_STEP, budget = null) {
   const out = [];
   let upTo = BigInt(from) - 1n;
   step = BigInt(step);
@@ -78,7 +78,11 @@ export async function readLogs(rpc, pool, from, to, step = LOG_STEP) {
       throw e;
     }
     if (!Array.isArray(logs)) throw new Error('pool-v2 scan: the node gave no list of logs');
-    for (const l of logs) { const e = decodeLog(l); if (e) out.push(e); }
+    for (const l of logs) {
+      const e = decodeLog(l);
+      if (e) out.push(e);
+      if (budget?.due()) await budget.pause();
+    }
     upTo = b;
     a = b + 1n;
   }
@@ -187,17 +191,24 @@ export class Scanner {
    * and a `diverged` error. A node that leaves the scan more than REORG_DEPTH blocks short of `to` is an error too (`behind` on it): what
    * was read is kept, and the wallet does not take a scan that old for the pool as it is now.
    */
-  async sync(rpc, pool, to = null) {
+  async sync(rpc, pool, to = null, budget = null) {
     if (this.broken) throw diverged('an earlier batch failed part way');
     const head = to ?? BigInt(await rpc('eth_blockNumber'));
     if (head <= this.block) return this;
-    const logs = await readLogs(rpc, pool, this.settled + 1n, head, this.logStep);
+    const logs = await readLogs(rpc, pool, this.settled + 1n, head, this.logStep, budget);
     if (!this.follows(logs)) throw diverged(`the logs after block ${this.settled} do not follow the tree (${this.tree.next} leaves)`);
-    try {
-      for (const e of logs) this.apply(e);
-    } catch (e) {
-      this.broken = true;
-      throw Object.assign(e, { diverged: true });
+    for (const e of logs) {
+      try { this.apply(e); } catch (error) {
+        this.broken = true;
+        throw Object.assign(error, { diverged: true });
+      }
+      // Cancellation interrupts the batch but is not evidence of a reorg.
+      if (budget?.due()) {
+        try { await budget.pause(); } catch (error) {
+          this.broken = true;
+          throw error;
+        }
+      }
     }
     if (logs.upTo > this.block) this.block = logs.upTo;
     this.settle(logs, head);
@@ -250,9 +261,13 @@ export class Scanner {
   }
 
   /** What a later visit needs to go on from here (wallet.js keeps it sealed): the block reached, the leaves, the notes, the deposit numbers. */
-  snapshot() {
+  snapshot() { return drain(this.snapshotSteps()); }
+  *snapshotSteps() {
     const leaves = [];
-    for (let i = 0n; i < this.tree.next; i++) leaves.push((this.tree.levels[0].get(i) ?? 0n).toString(16));
+    for (let i = 0n; i < this.tree.next; i++) {
+      leaves.push((this.tree.levels[0].get(i) ?? 0n).toString(16));
+      if ((i & 127n) === 127n) yield;
+    }
     const notes = this.notes.map(({ asset, v, rho, index, leaf, how, deposit, spent, spentAt }) => ({
       asset: String(asset), v: String(v), rho: String(rho), index: String(index), leaf: String(leaf), how, ...(deposit !== undefined ? { deposit } : {}), spent, ...(spent && spentAt != null ? { spentAt: String(spentAt) } : {}),
     }));
@@ -268,12 +283,16 @@ export class Scanner {
    * earlier form is not taken, and the wallet scans from the deploy block instead: v 1 says nothing of what was settled, and a v 2 scan may
    * have passed over a deposit at a number this browser handed out past its window.
    */
-  static restore(keys, snap, opts = {}) {
+  static restore(keys, snap, opts = {}) { return drain(Scanner.restoreSteps(keys, snap, opts)); }
+  static *restoreSteps(keys, snap, opts = {}) {
     if (snap?.v !== 3 || !Array.isArray(snap.leaves) || snap.leaves.length % 2 || !Array.isArray(snap.notes) || !Array.isArray(snap.recent) || !Array.isArray(snap.young)
       || !/^-?\d+$/.test(String(snap.block)) || !/^-?\d+$/.test(String(snap.settled)) || BigInt(snap.settled) > BigInt(snap.block)) throw new Error('pool-v2 scan: not a snapshot');
     const s = new Scanner(keys, { ...opts, gap: snap.gap });
-    for (let i = 0; i < snap.leaves.length; i += 2) s.tree.placePair(BigInt('0x' + snap.leaves[i]), BigInt('0x' + snap.leaves[i + 1]));
-    s.tree.settle();
+    for (let i = 0; i < snap.leaves.length; i += 2) {
+      s.tree.placePair(BigInt('0x' + snap.leaves[i]), BigInt('0x' + snap.leaves[i + 1]));
+      yield;
+    }
+    yield* s.tree.settleSteps();
     s.nextDeposit = Number(snap.nextDeposit) || 0;
     s.widen();
     for (const n of snap.notes) {
@@ -294,4 +313,35 @@ export class Scanner {
 
   unspent(asset) { return this.notes.filter((n) => !n.spent && (asset == null || n.asset === BigInt(asset))); }
   balance(asset) { return this.unspent(asset).reduce((a, n) => a + n.v, 0n); }
+}
+
+function drain(steps) {
+  let step;
+  do { step = steps.next(); } while (!step.done);
+  return step.value;
+}
+
+// One budget per wallet read. A microtask alone would starve input and paint.
+export function scanBudget(check) {
+  let deadline = performance.now() + 8;
+  const due = () => performance.now() >= deadline;
+  async function pause() {
+    // Scheduler continuations can outrank timers for the entire scan.
+    if (typeof MessageChannel === 'function') await new Promise(resolve => {
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = () => { port1.close(); port2.close(); resolve(); };
+      port2.postMessage(null);
+    });
+    else await new Promise(resolve => setTimeout(resolve, 0));
+    check();
+    deadline = performance.now() + 8;
+  }
+  async function run(steps) {
+    for (;;) {
+      const step = steps.next();
+      if (step.done) return step.value;
+      if (due()) await pause();
+    }
+  }
+  return { due, pause, run };
 }

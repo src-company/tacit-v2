@@ -40,10 +40,13 @@ function browser() {
       },
     },
   });
+  sim.listeners = new Map();
   const provider = {
+    on: (event, fn) => sim.listeners.set(event, fn),
+    removeListener: (event, fn) => { if (sim.listeners.get(event) === fn) sim.listeners.delete(event); },
     request: async ({ method, params }) => {
       if (method === 'eth_chainId') return sim.network;
-      if (method === 'eth_accounts') return sim.accounts ?? [from];
+      if (method === 'eth_accounts') { sim.onAccounts?.(); return sim.accounts ?? [from]; }
       if (method === 'eth_requestAccounts') return [from];
       if (method === 'eth_sendTransaction') {
         calls.push(params[0]);
@@ -58,9 +61,10 @@ function browser() {
   };
   sim.mount = async () => {
     const nodes = {};
+    const buttons = [{ disabled: false }, { disabled: false }];
     const card = {
       setAttribute() {},
-      querySelectorAll: () => [],
+      querySelectorAll: () => buttons,
       querySelector: (s) =>
         (nodes[s.split('"')[1]] ??= {
           classList: { toggle() {} },
@@ -73,13 +77,13 @@ function browser() {
         }),
     };
     globalThis.document = { querySelector: () => true, createElement: () => card };
-    const wallet = mountPoolV2Card(
+    const mounted = mountPoolV2Card(
       { append() {} },
       {
         config: { chainId: 1, pool, layout: 'bls', api: 'mock' },
         snarkjs: {},
-        getRoot: () => new Uint8Array(32).fill(5),
-        getProvider: () => provider,
+        getRoot: () => new Uint8Array(32).fill(sim.identity ?? 5),
+        getProvider: () => sim.replacement ?? provider,
         fetchRpc: async (_, i) => {
           if (sim.offline) throw Error('scan offline');
           const { method, params } = JSON.parse(i.body);
@@ -89,11 +93,12 @@ function browser() {
           return { json: async () => ({ result }) };
         },
       },
-    ).wallet();
+    );
+    const wallet = mounted.wallet();
     nodes.shield.amount = { value: '0.01' };
     for (let i = 0; i < 1000 && nodes.status.textContent === 'Reading pool v2…'; i++) await tick();
     return {
-      wallet,
+      wallet, card, refresh: mounted.refresh,
       nodes,
       status: () => nodes.status.textContent,
       submit: () => nodes.shield.submit({ target: nodes.shield }),
@@ -374,4 +379,102 @@ test('failed current sync refuses to shield even after a successful scan', async
   await a.submit();
   assert.match(a.status(), /scan offline/);
   assert.equal(s.calls.length, 0);
+});
+
+for (const change of ['account', 'chain', 'provider', 'identity', 'detached', 'accountsChanged', 'chainChanged', 'disconnect']) {
+  test('shield abandons a stale reservation before handoff: ' + change, async () => {
+    const s = browser(), a = await s.mount();
+    s.onAccounts = () => {
+      s.listeners.get(change)?.();
+      if (change === 'account') s.accounts = [pool];
+      if (change === 'chain') s.network = '0x2';
+      if (change === 'provider') s.replacement = {};
+      if (change === 'identity') s.identity = 6;
+      if (change === 'detached') a.card.isConnected = false;
+    };
+    await a.submit();
+    assert.match(a.status(), /changed/);
+    assert.equal(s.listeners.size, 0);
+    assert.equal(s.calls.length, 0);
+    assert.equal(a.wallet.nextDeposit(), 0);
+    assert.equal((await s.mount()).nodes.previous.hidden, true);
+  });
+}
+
+test('external refresh skips an active payment and account drift releases the unsent call', async () => {
+  const s = browser(), a = await s.mount();
+  const releases = [];
+  let scans = 0;
+  a.wallet.sync = async () => { scans++; };
+  a.wallet.withdraw = async () => {
+    await a.refresh();
+    s.accounts = [pool];
+    return { call: { to: pool, data: '0x' }, release: (opts) => releases.push(opts) };
+  };
+  const form = a.nodes.withdraw;
+  Object.assign(form, { self: { checked: true }, amount: { value: '0.01' }, to: { value: pool } });
+  await form.submit({ target: form });
+  assert.match(a.status(), /changed/);
+  assert.equal(scans, 0);
+  assert.equal(s.calls.length, 0);
+  assert.deepEqual(releases, [{ unsent: true }]);
+  await a.refresh();
+  assert.equal(scans, 1);
+});
+
+test('only a definite provider refusal marks a prepared payment unsent after handoff', async () => {
+  for (const code of [4001, 4900]) {
+    const s = browser(), a = await s.mount(), released = [];
+    s.send = () => { throw { code }; };
+    a.wallet.withdraw = async () => ({ call: { to: pool, data: '0x' }, release: (opts) => released.push(opts) });
+    const form = a.nodes.withdraw;
+    Object.assign(form, { self: { checked: true }, amount: { value: '0.01' }, to: { value: pool } });
+    await form.submit({ target: form });
+    assert.equal(s.calls.length, 1);
+    assert.deepEqual(released, [code === 4001 ? { unsent: true } : undefined]);
+  }
+});
+
+test('handoff accepts equivalent chain quantities and keeps the canonical transaction chain', async () => {
+  for (const network of [1, '1', '0x01']) {
+    const s = browser(), a = await s.mount();
+    s.network = network;
+    await a.submit();
+    assert.equal(s.calls.length, 1);
+    assert.equal(s.calls[0].chainId, '0x1');
+  }
+});
+
+test('handoff refuses a non-quantity even when BigInt would coerce it to the expected chain', async () => {
+  const s = browser(), a = await s.mount();
+  s.onAccounts = () => { s.network = true; };
+  await a.submit();
+  assert.match(a.status(), /changed/);
+  assert.equal(s.calls.length, 0);
+  assert.equal(a.wallet.nextDeposit(), 0);
+});
+
+test('host refresh visibly blocks payment and restores prior controls on success and failure', async () => {
+  const s = browser(), a = await s.mount();
+  const [submit, unavailable] = a.card.querySelectorAll('button');
+  unavailable.disabled = true;
+  a.nodes.status.textContent = 'Check your previous transaction.';
+  for (const fail of [false, true]) {
+    let finish;
+    const wait = new Promise(resolve => { finish = resolve; });
+    a.wallet.sync = async () => { await wait; if (fail) throw Error('offline'); };
+    const reading = a.refresh();
+    assert.equal(submit.disabled, true);
+    assert.equal(a.nodes.reading.textContent, 'Reading pool v2…');
+    await a.submit();
+    assert.equal(s.calls.length, 0);
+    finish();
+    if (fail) await assert.rejects(reading, /offline/);
+    else await reading;
+    assert.equal(a.nodes.reading.textContent, '');
+    assert.equal(a.status(), 'Check your previous transaction.');
+    assert.equal(submit.disabled, false);
+    assert.equal(unavailable.disabled, true);
+    assert.equal(s.calls.length, 0);
+  }
 });

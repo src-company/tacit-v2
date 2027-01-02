@@ -25,9 +25,10 @@ export function idbStore(dbName, storeName) {
     r.onsuccess = () => ok(r.result);
     r.onerror = () => no(r.error);
   });
-  const run = async (mode, f) => {
+  const run = async (mode, f, guard) => {
     const db = await open();
     try {
+      guard?.();
       return await new Promise((ok, no) => {
         const tx = db.transaction(storeName, mode), req = f(tx.objectStore(storeName));
         tx.oncomplete = () => ok(req.result);
@@ -35,7 +36,7 @@ export function idbStore(dbName, storeName) {
       });
     } finally { db.close(); }
   };
-  return { get: (k) => run('readonly', (s) => s.get(k)).then((v) => (v instanceof Uint8Array ? v : v ? new Uint8Array(v) : null)), set: (k, v) => run('readwrite', (s) => s.put(v, k)) };
+  return { get: (k) => run('readonly', (s) => s.get(k)).then((v) => (v instanceof Uint8Array ? v : v ? new Uint8Array(v) : null)), set: (k, v, guard) => run('readwrite', (s) => s.put(v, k), guard) };
 }
 
 export const FLAG = 'tacit-pool-v2';
@@ -218,7 +219,15 @@ export function mountPoolV2Card(el, host = {}) {
     s.querySelector('[data-pv2="fee-no"]').addEventListener('click', done(false), { once: true });
     s.querySelector('[data-pv2="fee-ok"]').focus();
   });
-  const w = createPoolV2Wallet({ root, chainId: BigInt(config.chainId), pool: config.pool, deployBlock: BigInt(config.deployBlock ?? 0), rpc,
+  // Remounting detaches the old card. Hosts can return a fresh copy of the same root.
+  const identity = Uint8Array.from(root);
+  function assertCurrent() {
+    const current = host.getRoot?.();
+    if (card.isConnected === false || !current || current.length !== identity.length || identity.some((b, i) => b !== current[i])) {
+      throw new Error('Sign-in changed. Reopen pool v2 and review the payment again.');
+    }
+  }
+  const w = createPoolV2Wallet({ assertCurrent, root, chainId: BigInt(config.chainId), pool: config.pool, deployBlock: BigInt(config.deployBlock ?? 0), rpc,
     relay: makeRelay({ api: config.api, chainId: Number(config.chainId) }), prove, store, scanStore, relayers: config.relayers ?? null, confirm: host.confirmFee ?? confirmFee,
     // a DualMode pool's fast spends carry a garnish packet beside the BLS proof: the host page may bring its own prover, else the one
     // the dapp serves (garnish-loader.js), loaded at the first fast spend
@@ -244,12 +253,19 @@ export function mountPoolV2Card(el, host = {}) {
 <form data-pv2="shield"><label for="pv2-sa">Shield ETH from your Ethereum wallet</label><div class="pv2-row"><input id="pv2-sa" name="amount" inputmode="decimal" placeholder="0.01" autocomplete="off"><button>Shield</button></div></form>
 <form data-pv2="send"><label for="pv2-to">Send privately to a pool v2 address</label><textarea id="pv2-to" name="to" placeholder="tacitp2:…"></textarea><div class="pv2-row"><input name="amount" inputmode="decimal" placeholder="0.01" autocomplete="off" aria-label="Amount to send in ETH"><button>Send</button></div><label class="pv2-self"><input type="checkbox" name="self"> Send it from my own Ethereum wallet (no relayer; you pay the gas, and your account shows as the sender)</label></form>
 <form data-pv2="withdraw"><label for="pv2-wd">Withdraw to an Ethereum address</label><input id="pv2-wd" name="to" placeholder="0x…" autocomplete="off"><div class="pv2-row"><input name="amount" inputmode="decimal" placeholder="0.01" autocomplete="off" aria-label="Amount to withdraw in ETH"><button>Withdraw</button></div><label class="pv2-self"><input type="checkbox" name="self"> Send it from my own Ethereum wallet (no relayer; you pay the gas, and your account shows as the sender)</label></form>
+<div data-pv2="reading" role="status"></div>
 <div class="pv2-st" data-pv2="status" role="status"></div>`;
   const $ = (k) => card.querySelector(`[data-pv2="${k}"]`);
   let busy = false;
   const status = (text, err = false) => { const s = $('status'); s.textContent = text; s.classList.toggle('err', err); };
   const paint = () => { $('balance').textContent = formatUnits(w.balance(ETH)); };
-  const refresh = async () => { await readShield(); await w.sync(); paint(); };
+  const refresh = async () => {
+    assertCurrent();
+    await readShield();
+    await w.sync();
+    assertCurrent();
+    paint();
+  };
   const run = (label, f) => async (ev) => {
     ev?.preventDefault?.();
     if (busy) return;
@@ -257,6 +273,7 @@ export function mountPoolV2Card(el, host = {}) {
     card.querySelectorAll('button').forEach((b) => { b.disabled = true; });
     try {
       status(label);
+      assertCurrent();
       const done = await f(ev?.target);
       try { await refresh(); } catch (e) {
         if (!done) throw e;
@@ -389,6 +406,47 @@ export function mountPoolV2Card(el, host = {}) {
     showShield(null);
     return 'Warning cleared. No transaction sent.';
   }, true)));
+  // Recheck after proving or reserving. Keep the final check and request in one turn.
+  const refused = Symbol();
+  async function handoff(eth, from, call, onUnsent, onUnknown) {
+    const chainId = '0x' + BigInt(config.chainId).toString(16);
+    let requested = false, changed = false;
+    const invalidate = () => { changed = true; };
+    const events = ['accountsChanged', 'chainChanged', 'disconnect'];
+    const watch = typeof eth.on === 'function' && typeof eth.removeListener === 'function';
+    try {
+      assertCurrent();
+      // The two provider reads can resolve on opposite sides of an account change.
+      if (watch) for (const event of events) eth.on(event, invalidate);
+      const [accounts, chain] = await Promise.all([
+        eth.request({ method: 'eth_accounts' }), eth.request({ method: 'eth_chainId' }),
+      ]);
+      assertCurrent();
+      // Some providers return a number or a zero-padded quantity.
+      const validChain = typeof chain === 'string' ? /^(?:0x[0-9a-f]+|[0-9]+)$/i.test(chain)
+        : Number.isSafeInteger(chain) || typeof chain === 'bigint';
+      if (changed || host.getProvider?.() !== eth || !Array.isArray(accounts) ||
+          accounts[0]?.toLowerCase() !== from.toLowerCase() || !validChain || BigInt(chain) !== BigInt(chainId)) {
+        throw new Error('Wallet account or network changed. Review the payment again.');
+      }
+      requested = true;
+      return await eth.request({ method: 'eth_sendTransaction', params: [{ ...call, from, chainId }] });
+    } catch (e) {
+      // Only an explicit refusal is certainly unsent after handoff.
+      if (!requested || e?.code === 4001) await onUnsent();
+      else {
+        if (onUnknown) { onUnknown(); throw e; }
+        throw new Error(uncertain, { cause: e });
+      }
+      if (requested) return refused;
+      throw e;
+    } finally {
+      // A broken listener implementation must not mask a returned transaction hash.
+      if (watch) for (const event of events) {
+        try { eth.removeListener(event, invalidate); } catch {}
+      }
+    }
+  }
   $('shield').addEventListener('submit', run('Waiting for your Ethereum wallet…', exclusive(async (f, prior) => {
     if (prior) throw new Error(uncertain);
     const units = parseUnits(f.amount.value);
@@ -404,16 +462,12 @@ export function mountPoolV2Card(el, host = {}) {
     const record = { deposit: c.deposit, from: from.toLowerCase(), units: String(units), hash: null };
     try { await history.write(record); } catch (e) { w.releaseDeposit(c.deposit); throw e; }
     showShield(record);
-    const chainId = '0x' + BigInt(config.chainId).toString(16);
-    let hash;
-    try { hash = await eth.request({ method: 'eth_sendTransaction', params: [{ from, to: c.to, data: c.data, value: '0x' + c.value.toString(16), chainId }] }); }
-    catch (e) {
-      if (e?.code !== 4001) throw new Error(uncertain);
+    const hash = await handoff(eth, from, { to: c.to, data: c.data, value: '0x' + c.value.toString(16) }, async () => {
       await history.write(null);
       showShield(null);
       w.releaseDeposit(c.deposit);
-      return 'Shield cancelled. Nothing sent.';
-    }
+    });
+    if (hash === refused) return 'Shield cancelled. Nothing sent.';
     if (typeof hash !== 'string' || !/^0x[0-9a-f]{64}$/i.test(hash) || BigInt(hash) === 0n) throw new Error(uncertain);
     record.hash = hash.toLowerCase();
     showShield(record);
@@ -441,12 +495,8 @@ export function mountPoolV2Card(el, host = {}) {
     await onPoolChain(eth, config.chainId);
     status('Proving on this device…');
     const r = await make({ from });
-    const chainId = '0x' + BigInt(config.chainId).toString(16);
-    let hash;
-    try { hash = await eth.request({ method: 'eth_sendTransaction', params: [{ from, to: r.call.to, data: r.call.data, chainId }] }); } catch (e) {
-      r.release({ unsent: e?.code === 4001 }); // the person refused it: nothing left, so it is forgotten. Any other error may have sent it
-      throw e;
-    }
+    const hash = await handoff(eth, from, r.call, () => r.release({ unsent: true }), () => r.release());
+    if (hash === refused) throw new Error('Payment cancelled. Nothing sent.');
     status('Sent from your wallet…');
     try { await waitOwnReceipt(eth, hash); } catch (e) { r.release(); throw new Error(`${e.message}. Refresh to see whether it landed.`); } // if it did land, the scan shows the notes spent
     f.reset();
@@ -465,5 +515,20 @@ export function mountPoolV2Card(el, host = {}) {
     return `Withdrawn. Relayer fee ${formatUnits(r.fee)} ETH. Transaction ${await landed(r, f)}`;
   }));
   run('Reading pool v2…', async () => '')();
-  return { refresh, wallet: () => w };
+  // Do not refresh under an open confirmation. The action refreshes on completion.
+  return { refresh: async () => {
+    if (busy) return;
+    busy = true;
+    // Keep the previous transaction outcome visible while the host reads.
+    const buttons = Array.from(card.querySelectorAll('button')).filter(b => !b.disabled);
+    try {
+      buttons.forEach(b => { b.disabled = true; });
+      $('reading').textContent = 'Reading pool v2…';
+      await refresh();
+    } finally {
+      busy = false;
+      $('reading').textContent = '';
+      buttons.forEach(b => { b.disabled = false; });
+    }
+  }, wallet: () => w };
 }
